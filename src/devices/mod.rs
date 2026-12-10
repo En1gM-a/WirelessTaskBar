@@ -58,6 +58,7 @@ pub(crate) fn forget_prefix_not_in<F>(
 struct SharkWorker {
     paths: Vec<String>,
     stop: Arc<Handle>,
+    needs_restart: Arc<AtomicBool>,
     handle: JoinHandle<()>,
 }
 
@@ -102,6 +103,7 @@ impl CoordinatorState {
 
     fn reconcile_topology(
         &mut self,
+        force_restart: bool,
         store: &Arc<ReadingStore>,
         notify: &Arc<dyn Fn() + Send + Sync>,
     ) {
@@ -132,7 +134,7 @@ impl CoordinatorState {
             .collect();
         new_razer.sort();
 
-        self.reconcile_shark(new_shark, store, notify);
+        self.reconcile_shark(new_shark, force_restart, store, notify);
 
         let prev_generic = self.generic_cache.matching_paths().to_vec();
         self.generic_cache.reconcile(&all_paths, store, &**notify);
@@ -156,7 +158,8 @@ impl CoordinatorState {
         let now = Instant::now();
         if !self.has_usb_polled() {
             self.next_usb_poll = None;
-        } else if vendor_arrived || generic_arrived || self.next_usb_poll.is_none() {
+        } else if force_restart || vendor_arrived || generic_arrived || self.next_usb_poll.is_none()
+        {
             self.next_usb_poll = Some(now);
         }
 
@@ -174,18 +177,22 @@ impl CoordinatorState {
     fn reconcile_shark(
         &mut self,
         new_shark: Vec<String>,
+        force_restart: bool,
         store: &Arc<ReadingStore>,
         notify: &Arc<dyn Fn() + Send + Sync>,
     ) {
         if let Some(worker) = self.shark_worker.take() {
-            if worker.handle.is_finished() {
-                let _ = worker.handle.join();
-            } else if worker.paths == new_shark && !new_shark.is_empty() {
+            let dead_or_errored =
+                worker.handle.is_finished() || worker.needs_restart.load(Ordering::Acquire);
+            if !force_restart
+                && !dead_or_errored
+                && worker.paths == new_shark
+                && !new_shark.is_empty()
+            {
                 self.shark_worker = Some(worker);
                 return;
-            } else {
-                worker.shutdown();
             }
+            worker.shutdown();
         }
 
         if new_shark.is_empty() {
@@ -197,15 +204,18 @@ impl CoordinatorState {
 
         if let Some(shark_stop) = win32::create_event(true) {
             let shark_stop = Arc::new(shark_stop);
-            let handle = shark::spawn_shark_reader(
+            let needs_restart = Arc::new(AtomicBool::new(false));
+            let handle = shark::spawn_shark_reader_monitored(
                 new_shark.clone(),
                 Arc::clone(&shark_stop),
                 Arc::clone(store),
                 Arc::clone(notify),
+                Arc::clone(&needs_restart),
             );
             self.shark_worker = Some(SharkWorker {
                 paths: new_shark,
                 stop: shark_stop,
+                needs_restart,
                 handle,
             });
         }
@@ -255,17 +265,10 @@ impl DeviceCoordinator {
                 if is_stopped(Some(stop_h)) {
                     break;
                 }
-                if dirty_flag.swap(false, Ordering::AcqRel) {
-                    state.reconcile_topology(&store, &notify);
-                }
-                if poll_flag.swap(false, Ordering::AcqRel) {
-                    let now = Instant::now();
-                    if state.bt_present {
-                        state.next_bt_poll = Some(now);
-                    }
-                    if state.has_usb_polled() {
-                        state.next_usb_poll = Some(now);
-                    }
+                let dirty = dirty_flag.swap(false, Ordering::AcqRel);
+                let force_poll = poll_flag.swap(false, Ordering::AcqRel);
+                if dirty || force_poll {
+                    state.reconcile_topology(force_poll, &store, &notify);
                 }
                 if is_stopped(Some(stop_h)) {
                     break;
@@ -340,8 +343,8 @@ impl DeviceCoordinator {
     }
 
     pub fn on_power_resume(&self) {
-        self.topology_dirty.store(true, Ordering::Release);
         self.poll_now.store(true, Ordering::Release);
+        self.topology_dirty.store(true, Ordering::Release);
         win32::set_event(self.wake_event.0);
     }
 
@@ -398,5 +401,50 @@ mod tests {
 
         st.next_usb_poll = Some(now - Duration::from_secs(1));
         assert_eq!(st.next_wait_ms(now), 0);
+    }
+
+    #[test]
+    fn reconcile_shark_replaces_dying_or_forced_worker_even_when_paths_match() {
+        let store = Arc::new(ReadingStore::new());
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let path = r"\\?\hid#vid_1d57&pid_fa60&mi_02#test#{x}".to_string();
+
+        let make_waiting_worker = |needs_restart_val: bool| -> SharkWorker {
+            let stop = Arc::new(win32::create_event(true).unwrap());
+            let stop_clone = Arc::clone(&stop);
+            let needs_restart = Arc::new(AtomicBool::new(needs_restart_val));
+            let handle = std::thread::spawn(move || {
+                unsafe { WaitForSingleObject(stop_clone.0, INFINITE) };
+            });
+            SharkWorker {
+                paths: vec![path.clone()],
+                stop,
+                needs_restart,
+                handle,
+            }
+        };
+
+        let mut st = CoordinatorState::new();
+
+        // Healthy worker with matching paths and force_restart=false is retained
+        st.shark_worker = Some(make_waiting_worker(false));
+        let orig_stop = Arc::clone(&st.shark_worker.as_ref().unwrap().stop);
+        st.reconcile_shark(vec![path.clone()], false, &store, &notify);
+        assert!(Arc::ptr_eq(&orig_stop, &st.shark_worker.as_ref().unwrap().stop));
+
+        // Healthy worker with force_restart=true (power resume) is replaced cleanly
+        st.reconcile_shark(vec![path.clone()], true, &store, &notify);
+        let restarted_stop = Arc::clone(&st.shark_worker.as_ref().unwrap().stop);
+        assert!(!Arc::ptr_eq(&orig_stop, &restarted_stop));
+        st.shark_worker.take().unwrap().shutdown();
+
+        // Worker marked needs_restart=true (failed ReadFile before thread exit) is NOT retained
+        let dying = make_waiting_worker(true);
+        let dying_stop = Arc::clone(&dying.stop);
+        st.shark_worker = Some(dying);
+        st.reconcile_shark(vec![path.clone()], false, &store, &notify);
+        let fresh_stop = Arc::clone(&st.shark_worker.as_ref().unwrap().stop);
+        assert!(!Arc::ptr_eq(&dying_stop, &fresh_stop));
+        st.shark_worker.take().unwrap().shutdown();
     }
 }
