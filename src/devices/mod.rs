@@ -1,0 +1,402 @@
+pub mod aula;
+pub mod bluetooth;
+pub mod generic_hid;
+pub mod logitech;
+pub mod razer;
+pub mod shark;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Threading::{
+    INFINITE, WaitForMultipleObjects, WaitForSingleObject,
+};
+
+use crate::state::ReadingStore;
+use crate::win32::{self, Handle};
+
+const BT_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const USB_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+pub(crate) fn stop_opt(stop: HANDLE) -> Option<HANDLE> {
+    (!stop.is_null() && stop != INVALID_HANDLE_VALUE).then_some(stop)
+}
+
+pub(crate) fn is_stopped(stop: Option<HANDLE>) -> bool {
+    stop.is_some_and(|h| unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0)
+}
+
+pub(crate) fn forget_prefix_not_in<F>(
+    store: &ReadingStore,
+    prefix: &str,
+    keep: F,
+    notify: &dyn Fn(),
+) where
+    F: Fn(&str) -> bool,
+{
+    let (items, _) = store.snapshot(Instant::now());
+    let mut changed = false;
+    for (key, _) in items {
+        if key.starts_with(prefix) && !keep(&key) && store.forget(&key) {
+            changed = true;
+        }
+    }
+    if changed {
+        notify();
+    }
+}
+
+struct SharkWorker {
+    paths: Vec<String>,
+    stop: Arc<Handle>,
+    handle: JoinHandle<()>,
+}
+
+impl SharkWorker {
+    fn shutdown(self) {
+        win32::set_event(self.stop.0);
+        let _ = self.handle.join();
+    }
+}
+
+struct CoordinatorState {
+    shark_worker: Option<SharkWorker>,
+    generic_cache: generic_hid::GenericHidCache,
+    aula_paths: Vec<String>,
+    logi_paths: Vec<String>,
+    razer_paths: Vec<String>,
+    bt_present: bool,
+    next_bt_poll: Option<Instant>,
+    next_usb_poll: Option<Instant>,
+}
+
+impl CoordinatorState {
+    fn new() -> Self {
+        Self {
+            shark_worker: None,
+            generic_cache: generic_hid::GenericHidCache::new(),
+            aula_paths: Vec::new(),
+            logi_paths: Vec::new(),
+            razer_paths: Vec::new(),
+            bt_present: false,
+            next_bt_poll: None,
+            next_usb_poll: None,
+        }
+    }
+
+    fn has_usb_polled(&self) -> bool {
+        !self.aula_paths.is_empty()
+            || !self.logi_paths.is_empty()
+            || !self.razer_paths.is_empty()
+            || !self.generic_cache.matching_paths().is_empty()
+    }
+
+    fn reconcile_topology(
+        &mut self,
+        store: &Arc<ReadingStore>,
+        notify: &Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let all_paths = win32::hid_paths();
+
+        let mut new_shark: Vec<String> = all_paths
+            .iter()
+            .filter(|p| shark::is_shark_path(p))
+            .cloned()
+            .collect();
+        new_shark.sort();
+        let mut new_aula: Vec<String> = all_paths
+            .iter()
+            .filter(|p| aula::is_aula_path(p))
+            .cloned()
+            .collect();
+        new_aula.sort();
+        let mut new_logi: Vec<String> = all_paths
+            .iter()
+            .filter(|p| generic_hid::usb_vid(p).as_deref() == Some("046d"))
+            .cloned()
+            .collect();
+        new_logi.sort();
+        let mut new_razer: Vec<String> = all_paths
+            .iter()
+            .filter(|p| generic_hid::usb_vid(p).as_deref() == Some("1532"))
+            .cloned()
+            .collect();
+        new_razer.sort();
+
+        self.reconcile_shark(new_shark, store, notify);
+
+        let prev_generic = self.generic_cache.matching_paths().to_vec();
+        self.generic_cache.reconcile(&all_paths, store, &**notify);
+        let generic_arrived = !self.generic_cache.matching_paths().is_empty()
+            && self.generic_cache.matching_paths() != prev_generic.as_slice();
+
+        if new_aula.is_empty() && store.forget("aula") {
+            notify();
+        }
+        logitech::forget_gone(&new_logi, store, &**notify);
+        razer::forget_gone(&new_razer, store, &**notify);
+
+        let vendor_arrived = (!new_aula.is_empty() && new_aula != self.aula_paths)
+            || (!new_logi.is_empty() && new_logi != self.logi_paths)
+            || (!new_razer.is_empty() && new_razer != self.razer_paths);
+
+        self.aula_paths = new_aula;
+        self.logi_paths = new_logi;
+        self.razer_paths = new_razer;
+
+        let now = Instant::now();
+        if !self.has_usb_polled() {
+            self.next_usb_poll = None;
+        } else if vendor_arrived || generic_arrived || self.next_usb_poll.is_none() {
+            self.next_usb_poll = Some(now);
+        }
+
+        let new_bt = bluetooth::has_bluetooth_devices();
+        if !new_bt {
+            bluetooth::forget_all(store, &**notify);
+            self.bt_present = false;
+            self.next_bt_poll = None;
+        } else {
+            self.bt_present = true;
+            self.next_bt_poll = Some(now);
+        }
+    }
+
+    fn reconcile_shark(
+        &mut self,
+        new_shark: Vec<String>,
+        store: &Arc<ReadingStore>,
+        notify: &Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if let Some(worker) = self.shark_worker.take() {
+            if worker.handle.is_finished() {
+                let _ = worker.handle.join();
+            } else if worker.paths == new_shark && !new_shark.is_empty() {
+                self.shark_worker = Some(worker);
+                return;
+            } else {
+                worker.shutdown();
+            }
+        }
+
+        if new_shark.is_empty() {
+            if store.forget("shark") {
+                notify();
+            }
+            return;
+        }
+
+        if let Some(shark_stop) = win32::create_event(true) {
+            let shark_stop = Arc::new(shark_stop);
+            let handle = shark::spawn_shark_reader(
+                new_shark.clone(),
+                Arc::clone(&shark_stop),
+                Arc::clone(store),
+                Arc::clone(notify),
+            );
+            self.shark_worker = Some(SharkWorker {
+                paths: new_shark,
+                stop: shark_stop,
+                handle,
+            });
+        }
+    }
+
+    fn next_wait_ms(&self, now: Instant) -> u32 {
+        let next_due = match (self.next_bt_poll, self.next_usb_poll) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match next_due {
+            None => INFINITE,
+            Some(due) => due
+                .saturating_duration_since(now)
+                .as_millis()
+                .min((INFINITE - 1) as u128) as u32,
+        }
+    }
+}
+
+pub struct DeviceCoordinator {
+    topology_dirty: Arc<AtomicBool>,
+    poll_now: Arc<AtomicBool>,
+    wake_event: Arc<Handle>,
+    stop_event: Arc<Handle>,
+    poller: Option<JoinHandle<()>>,
+}
+
+impl DeviceCoordinator {
+    pub fn start(store: Arc<ReadingStore>, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let topology_dirty = Arc::new(AtomicBool::new(true));
+        let poll_now = Arc::new(AtomicBool::new(false));
+        let wake_event = Arc::new(win32::create_event(false).expect("wake_event"));
+        let stop_event = Arc::new(win32::create_event(true).expect("stop_event"));
+
+        let dirty_flag = Arc::clone(&topology_dirty);
+        let poll_flag = Arc::clone(&poll_now);
+        let wake_clone = Arc::clone(&wake_event);
+        let stop_clone = Arc::clone(&stop_event);
+
+        let poller = std::thread::spawn(move || {
+            let mut state = CoordinatorState::new();
+            let handles = [wake_clone.0, stop_clone.0];
+            let stop_h = stop_clone.0;
+
+            loop {
+                if is_stopped(Some(stop_h)) {
+                    break;
+                }
+                if dirty_flag.swap(false, Ordering::AcqRel) {
+                    state.reconcile_topology(&store, &notify);
+                }
+                if poll_flag.swap(false, Ordering::AcqRel) {
+                    let now = Instant::now();
+                    if state.bt_present {
+                        state.next_bt_poll = Some(now);
+                    }
+                    if state.has_usb_polled() {
+                        state.next_usb_poll = Some(now);
+                    }
+                }
+                if is_stopped(Some(stop_h)) {
+                    break;
+                }
+
+                let now = Instant::now();
+                if state.next_bt_poll.is_some_and(|due| now >= due) {
+                    bluetooth::poll_windows_battery(&store, &*notify);
+                    state.next_bt_poll = state
+                        .bt_present
+                        .then(|| Instant::now() + BT_POLL_INTERVAL);
+                }
+                if is_stopped(Some(stop_h)) {
+                    break;
+                }
+
+                if state.next_usb_poll.is_some_and(|due| now >= due) {
+                    if !state.aula_paths.is_empty() {
+                        aula::poll_aula(&state.aula_paths, stop_h, &store, &*notify);
+                    }
+                    if is_stopped(Some(stop_h)) {
+                        break;
+                    }
+                    if !state.logi_paths.is_empty() {
+                        logitech::poll_logi(&state.logi_paths, stop_h, &store, &*notify);
+                    }
+                    if is_stopped(Some(stop_h)) {
+                        break;
+                    }
+                    if !state.razer_paths.is_empty() {
+                        razer::poll_razer(&state.razer_paths, &store, &*notify);
+                    }
+                    if is_stopped(Some(stop_h)) {
+                        break;
+                    }
+                    if !state.generic_cache.matching_paths().is_empty() {
+                        state.generic_cache.poll(&store, &*notify);
+                    }
+                    state.next_usb_poll = state
+                        .has_usb_polled()
+                        .then(|| Instant::now() + USB_POLL_INTERVAL);
+                }
+
+                if is_stopped(Some(stop_h)) {
+                    break;
+                }
+                let timeout_ms = state.next_wait_ms(Instant::now());
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
+                if wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT {
+                    continue;
+                }
+                break;
+            }
+
+            if let Some(worker) = state.shark_worker.take() {
+                worker.shutdown();
+            }
+        });
+
+        Self {
+            topology_dirty,
+            poll_now,
+            wake_event,
+            stop_event,
+            poller: Some(poller),
+        }
+    }
+
+    pub fn on_device_change(&self) {
+        self.topology_dirty.store(true, Ordering::Release);
+        win32::set_event(self.wake_event.0);
+    }
+
+    pub fn on_power_resume(&self) {
+        self.topology_dirty.store(true, Ordering::Release);
+        self.poll_now.store(true, Ordering::Release);
+        win32::set_event(self.wake_event.0);
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        win32::set_event(self.stop_event.0);
+        if let Some(h) = self.poller.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for DeviceCoordinator {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ReadingStore;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn coordinator_lifecycle_starts_notifies_and_stops_cleanly() {
+        let store = Arc::new(ReadingStore::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            calls_clone.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let coord = DeviceCoordinator::start(store, notify);
+        coord.on_device_change();
+        coord.on_power_resume();
+        coord.stop();
+    }
+
+    #[test]
+    fn coordinator_state_next_wait_ms_returns_infinite_when_idle() {
+        let mut st = CoordinatorState::new();
+        let now = Instant::now();
+        assert_eq!(st.next_wait_ms(now), INFINITE);
+
+        st.next_bt_poll = Some(now + Duration::from_secs(30));
+        st.next_usb_poll = Some(now + Duration::from_secs(60));
+        let ms = st.next_wait_ms(now);
+        assert!(ms > 29_000 && ms <= 30_000);
+
+        st.next_usb_poll = Some(now - Duration::from_secs(1));
+        assert_eq!(st.next_wait_ms(now), 0);
+    }
+}
