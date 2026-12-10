@@ -3,5 +3,9 @@ mod state;
 mod win32;
 #[allow(dead_code)]
 mod devices;
+#[allow(dead_code)]
+mod icon;
+#[allow(dead_code)]
+mod tray;
 
 fn main() {}
