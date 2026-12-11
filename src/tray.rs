@@ -44,10 +44,12 @@ const TIMER_STALE: usize = 1;
 const TIMER_PIN: usize = 2;
 const TIMER_DEVCHANGE: usize = 3;
 const TIMER_UPDATE: usize = 4;
+const TIMER_INITIAL_BALLOON: usize = 5;
 
 const DEVCHANGE_DEBOUNCE_MS: u32 = 500;
 const UPDATE_STARTUP_DELAY_MS: u32 = 15_000;
 const UPDATE_INTERVAL_MS: u32 = 86_400_000;
+const INITIAL_BALLOON_GRACE_MS: u32 = 2_500;
 
 const IDM_CHECK_UPDATE: usize = 1001;
 const IDM_EXIT: usize = 1002;
@@ -131,6 +133,32 @@ fn next_pin_delay_ms(stage: u8, pinned: bool) -> Option<(u8, u32)> {
         0 => Some((1, 4_000)),
         1 => Some((2, 10_000)),
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialBalloonAction {
+    Wait,
+    ArmGrace,
+    ShowNow,
+}
+
+fn decide_initial_balloon(
+    has_pending: bool,
+    has_any_icon: bool,
+    has_real_icon: bool,
+    grace_armed: bool,
+    grace_elapsed: bool,
+) -> InitialBalloonAction {
+    if !has_pending {
+        return InitialBalloonAction::Wait;
+    }
+    if has_real_icon || (grace_elapsed && has_any_icon) {
+        InitialBalloonAction::ShowNow
+    } else if !grace_elapsed && !grace_armed {
+        InitialBalloonAction::ArmGrace
+    } else {
+        InitialBalloonAction::Wait
     }
 }
 
@@ -223,6 +251,7 @@ struct TrayState {
     destroyed: Cell<bool>,
     menu_open: Cell<bool>,
     initial_balloon: RefCell<Option<String>>,
+    initial_balloon_armed: Cell<bool>,
     pending_balloon: RefCell<Option<(String, String)>>,
     pin_stage: Cell<Option<u8>>,
     syncing: Cell<bool>,
@@ -255,6 +284,7 @@ impl TrayState {
             destroyed: Cell::new(false),
             menu_open: Cell::new(false),
             initial_balloon: RefCell::new(initial_balloon),
+            initial_balloon_armed: Cell::new(false),
             pending_balloon: RefCell::new(None),
             pin_stage: Cell::new(None),
             syncing: Cell::new(false),
@@ -445,11 +475,11 @@ impl TrayState {
             self.arm_pin_timer();
         }
 
+        self.maybe_show_initial_balloon(false);
+
         if self.first_icon_uid().is_some() {
-            if let Some(body) = self.initial_balloon.borrow_mut().take() {
-                self.show_balloon("WirelessTaskBar", &body);
-            }
-            if let Some((title, body)) = self.pending_balloon.borrow_mut().take() {
+            let pending = self.pending_balloon.borrow_mut().take();
+            if let Some((title, body)) = pending {
                 self.show_balloon(&title, &body);
             }
         }
@@ -462,6 +492,51 @@ impl TrayState {
                 KillTimer(hwnd, TIMER_STALE);
             },
         }
+    }
+
+    fn maybe_show_initial_balloon(&self, grace_elapsed: bool) {
+        let has_pending = self.initial_balloon.borrow().is_some();
+        if !has_pending {
+            return;
+        }
+        let hwnd = self.hwnd.get();
+        if hwnd.is_null() {
+            return;
+        }
+        let (has_any_icon, has_real_icon) = {
+            let map = self.icons.borrow();
+            (!map.is_empty(), map.keys().any(|k| k != "none"))
+        };
+        match decide_initial_balloon(
+            has_pending,
+            has_any_icon,
+            has_real_icon,
+            self.initial_balloon_armed.get(),
+            grace_elapsed,
+        ) {
+            InitialBalloonAction::ShowNow => {
+                let body = self.initial_balloon.borrow_mut().take();
+                self.initial_balloon_armed.set(false);
+                unsafe {
+                    KillTimer(hwnd, TIMER_INITIAL_BALLOON);
+                }
+                if let Some(body) = body {
+                    self.show_balloon("WirelessTaskBar", &body);
+                }
+            }
+            InitialBalloonAction::ArmGrace => {
+                self.initial_balloon_armed.set(true);
+                unsafe {
+                    SetTimer(hwnd, TIMER_INITIAL_BALLOON, INITIAL_BALLOON_GRACE_MS, None);
+                }
+            }
+            InitialBalloonAction::Wait => {}
+        }
+    }
+
+    fn on_initial_balloon_timer(&self) {
+        self.initial_balloon_armed.set(false);
+        self.maybe_show_initial_balloon(true);
     }
 
     fn on_taskbar_created(&self) {
@@ -704,6 +779,11 @@ unsafe extern "system" fn wnd_proc(
                 }
                 0
             }
+            TIMER_INITIAL_BALLOON => {
+                KillTimer(hwnd, TIMER_INITIAL_BALLOON);
+                state.on_initial_balloon_timer();
+                0
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         },
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -808,10 +888,10 @@ pub fn run_tray_loop(
     };
     state.hdevnotify.set(hdevnotify);
 
-    state.sync_icons();
-
     let coord = on_setup_coordinator(hwnd as isize);
     *state.coordinator.borrow_mut() = Some(coord);
+
+    state.sync_icons();
 
     if !no_update {
         unsafe {
@@ -951,6 +1031,43 @@ mod tests {
 
         // PostMessageW to dead_hwnd fails and must reclaim Box<(String, String)> without crashing.
         post_balloon(dead_hwnd as isize, "Title".into(), "Body".into());
+    }
+
+    #[test]
+    fn initial_balloon_defers_none_until_grace_and_fires_immediately_on_real_icon() {
+        // Without a pending balloon, nothing happens.
+        assert_eq!(
+            decide_initial_balloon(false, true, true, false, false),
+            InitialBalloonAction::Wait
+        );
+
+        // Only "none" present before timeout: arm the 2.5 s grace timer instead of firing now
+        // (avoids immediate NIM_DELETE dismissal when a real device reports milliseconds later).
+        assert_eq!(
+            decide_initial_balloon(true, true, false, false, false),
+            InitialBalloonAction::ArmGrace
+        );
+        // Subsequent sync while only "none" is still present and timer already armed: keep waiting.
+        assert_eq!(
+            decide_initial_balloon(true, true, false, true, false),
+            InitialBalloonAction::Wait
+        );
+
+        // Real device icon present before timeout (whether grace timer was armed or not): fire immediately.
+        assert_eq!(
+            decide_initial_balloon(true, true, true, false, false),
+            InitialBalloonAction::ShowNow
+        );
+        assert_eq!(
+            decide_initial_balloon(true, true, true, true, false),
+            InitialBalloonAction::ShowNow
+        );
+
+        // Only "none" present when grace timer elapses: safe to fire on "none".
+        assert_eq!(
+            decide_initial_balloon(true, true, false, false, true),
+            InitialBalloonAction::ShowNow
+        );
     }
 
     #[test]
