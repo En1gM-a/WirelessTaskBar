@@ -62,6 +62,19 @@ struct TrayIconEntry {
     size: i32,
 }
 
+impl TrayIconEntry {
+    fn apply_modify(&mut self, new_hicon: Option<HICON>, desc: IconDesc, light: bool, size: i32) {
+        if let Some(hicon) = new_hicon {
+            self.hicon = hicon;
+            self.desc = desc;
+            self.light = light;
+            self.size = size;
+        } else {
+            self.desc.tip = desc.tip;
+        }
+    }
+}
+
 struct MenuGuard(HMENU);
 
 impl Drop for MenuGuard {
@@ -451,17 +464,14 @@ impl TrayState {
                 Action::Modify(uid, old_hicon) => {
                     let new_hicon =
                         render_tray_icon(size, desc.kind.glyph(), desc.percent, desc.bar, light);
-                    let active_hicon = new_hicon.unwrap_or(old_hicon);
+                    let tip = desc.tip.clone();
                     {
                         let mut map = self.icons.borrow_mut();
                         if let Some(entry) = map.get_mut(&key) {
-                            entry.hicon = active_hicon;
-                            entry.desc = desc.clone();
-                            entry.light = light;
-                            entry.size = size;
+                            entry.apply_modify(new_hicon, desc, light, size);
                         }
                     }
-                    send_icon_update(hwnd, NIM_MODIFY, uid, new_hicon, &desc.tip);
+                    send_icon_update(hwnd, NIM_MODIFY, uid, new_hicon, &tip);
                     if new_hicon.is_some() && !old_hicon.is_null() {
                         unsafe {
                             DestroyIcon(old_hicon);
@@ -914,7 +924,8 @@ pub fn run_tray_loop(
     state.quitting.set(true);
     state.cleanup_ui();
 
-    if let Some(coord) = state.coordinator.borrow_mut().take() {
+    let coord = state.coordinator.borrow_mut().take();
+    if let Some(coord) = coord {
         coord.stop();
     }
 
@@ -1151,5 +1162,50 @@ mod tests {
             UnregisterClassW(class_w.as_ptr(), hinst);
         }
         assert!(relaunch_seen.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn tray_icon_entry_apply_modify_preserves_visual_cache_on_render_failure() {
+        use crate::state::{BarColor, DeviceKind};
+
+        let old_icon = 0x100usize as HICON;
+        let new_icon = 0x200usize as HICON;
+        let orig_desc = IconDesc {
+            kind: DeviceKind::Mouse,
+            percent: 80,
+            bar: BarColor::Green,
+            tip: "Mouse: 80%".into(),
+        };
+        let mut entry = TrayIconEntry {
+            uid: 1,
+            hicon: old_icon,
+            desc: orig_desc.clone(),
+            light: false,
+            size: 16,
+        };
+
+        // Render failure updates tip only, keeping old hicon/light/size and visual desc fields
+        // so the next sync retries rendering the icon.
+        let next_desc = IconDesc {
+            kind: DeviceKind::Mouse,
+            percent: 15,
+            bar: BarColor::Red,
+            tip: "Mouse: 15%".into(),
+        };
+        entry.apply_modify(None, next_desc.clone(), true, 24);
+        assert_eq!(entry.hicon, old_icon);
+        assert!(!entry.light);
+        assert_eq!(entry.size, 16);
+        assert_eq!(entry.desc.percent, 80);
+        assert_eq!(entry.desc.bar, BarColor::Green);
+        assert_eq!(entry.desc.tip, "Mouse: 15%");
+        assert_ne!(entry.desc, next_desc);
+
+        // Render success updates hicon, full desc, light, and size.
+        entry.apply_modify(Some(new_icon), next_desc.clone(), true, 24);
+        assert_eq!(entry.hicon, new_icon);
+        assert!(entry.light);
+        assert_eq!(entry.size, 24);
+        assert_eq!(entry.desc, next_desc);
     }
 }

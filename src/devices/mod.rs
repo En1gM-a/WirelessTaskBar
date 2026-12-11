@@ -76,6 +76,7 @@ struct CoordinatorState {
     logi_paths: Vec<String>,
     razer_paths: Vec<String>,
     bt_present: bool,
+    bt_topology_retry: bool,
     next_bt_poll: Option<Instant>,
     next_usb_poll: Option<Instant>,
 }
@@ -89,6 +90,7 @@ impl CoordinatorState {
             logi_paths: Vec::new(),
             razer_paths: Vec::new(),
             bt_present: false,
+            bt_topology_retry: false,
             next_bt_poll: None,
             next_usb_poll: None,
         }
@@ -164,13 +166,63 @@ impl CoordinatorState {
         }
 
         let new_bt = bluetooth::has_bluetooth_devices();
-        if !new_bt {
-            bluetooth::forget_all(store, &**notify);
-            self.bt_present = false;
-            self.next_bt_poll = None;
-        } else {
-            self.bt_present = true;
-            self.next_bt_poll = Some(now);
+        self.reconcile_bt(new_bt, now, store, &**notify);
+    }
+
+    fn reconcile_bt(
+        &mut self,
+        bt_present: Option<bool>,
+        now: Instant,
+        store: &ReadingStore,
+        notify: &dyn Fn(),
+    ) {
+        match bt_present {
+            Some(true) => {
+                self.bt_present = true;
+                self.bt_topology_retry = false;
+                self.next_bt_poll = Some(now);
+            }
+            Some(false) => {
+                bluetooth::forget_all(store, notify);
+                self.bt_present = false;
+                self.bt_topology_retry = false;
+                self.next_bt_poll = None;
+            }
+            None => {
+                // Transient PnP race: keep prior bt_present and "win:" readings,
+                // and ensure a retry poll stays scheduled.
+                self.bt_topology_retry = true;
+                if self.next_bt_poll.is_none() {
+                    self.next_bt_poll = Some(now + BT_POLL_INTERVAL);
+                }
+            }
+        }
+    }
+
+    fn run_bt_tick_with<H, P>(
+        &mut self,
+        now: Instant,
+        store: &ReadingStore,
+        notify: &dyn Fn(),
+        has_bt: H,
+        poll_bt: P,
+    ) where
+        H: FnOnce() -> Option<bool>,
+        P: FnOnce(&ReadingStore, &dyn Fn()) -> bool,
+    {
+        if !self.next_bt_poll.is_some_and(|due| now >= due) {
+            return;
+        }
+        if self.bt_topology_retry {
+            self.reconcile_bt(has_bt(), now, store, notify);
+            if self.bt_topology_retry {
+                self.next_bt_poll = Some(Instant::now() + BT_POLL_INTERVAL);
+                return;
+            }
+        }
+        if self.next_bt_poll.is_some_and(|due| now >= due) {
+            poll_bt(store, notify);
+            self.next_bt_poll = self.bt_present.then(|| Instant::now() + BT_POLL_INTERVAL);
         }
     }
 
@@ -228,10 +280,11 @@ impl CoordinatorState {
         };
         match next_due {
             None => INFINITE,
-            Some(due) => due
-                .saturating_duration_since(now)
-                .as_millis()
-                .min((INFINITE - 1) as u128) as u32,
+            Some(due) if due <= now => 0,
+            Some(due) => {
+                let ms = due.duration_since(now).as_millis().max(1);
+                ms.min((INFINITE - 1) as u128) as u32
+            }
         }
     }
 }
@@ -275,12 +328,13 @@ impl DeviceCoordinator {
                 }
 
                 let now = Instant::now();
-                if state.next_bt_poll.is_some_and(|due| now >= due) {
-                    bluetooth::poll_windows_battery(&store, &*notify);
-                    state.next_bt_poll = state
-                        .bt_present
-                        .then(|| Instant::now() + BT_POLL_INTERVAL);
-                }
+                state.run_bt_tick_with(
+                    now,
+                    &store,
+                    &*notify,
+                    bluetooth::has_bluetooth_devices,
+                    bluetooth::poll_windows_battery,
+                );
                 if is_stopped(Some(stop_h)) {
                     break;
                 }
@@ -399,8 +453,98 @@ mod tests {
         let ms = st.next_wait_ms(now);
         assert!(ms > 29_000 && ms <= 30_000);
 
+        st.next_usb_poll = Some(now + Duration::from_micros(250));
+        assert_eq!(st.next_wait_ms(now), 1);
+
+        st.next_usb_poll = Some(now);
+        assert_eq!(st.next_wait_ms(now), 0);
+
         st.next_usb_poll = Some(now - Duration::from_secs(1));
         assert_eq!(st.next_wait_ms(now), 0);
+    }
+
+    #[test]
+    fn reconcile_bt_none_preserves_state_and_schedules_retry() {
+        let store = ReadingStore::new();
+        let notify_calls = AtomicUsize::new(0);
+        let notify = || {
+            notify_calls.fetch_add(1, Ordering::Relaxed);
+        };
+        let now = Instant::now();
+        store.report(
+            "win:c1",
+            "WH-1000XM4".into(),
+            crate::state::DeviceKind::Headset,
+            85,
+            false,
+            Duration::from_secs(120),
+            now,
+        );
+
+        let mut st = CoordinatorState::new();
+        st.bt_present = true;
+        st.next_bt_poll = Some(now + BT_POLL_INTERVAL);
+
+        // Transient PnP failure (None) keeps bt_present=true, keeps existing "win:" readings,
+        // does not fire notify(), and leaves next_bt_poll scheduled.
+        st.reconcile_bt(None, now, &store, &notify);
+        assert!(st.bt_present);
+        assert!(st.bt_topology_retry);
+        assert!(st.next_bt_poll.is_some());
+        assert_eq!(notify_calls.load(Ordering::Relaxed), 0);
+        let (items, _) = store.snapshot(now);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, "win:c1");
+
+        // Even when bt_present started false and next_bt_poll was None, None schedules a retry.
+        let mut cold = CoordinatorState::new();
+        cold.reconcile_bt(None, now, &store, &notify);
+        assert!(!cold.bt_present);
+        assert!(cold.bt_topology_retry);
+        assert_eq!(cold.next_bt_poll, Some(now + BT_POLL_INTERVAL));
+
+        // When the retry tick runs and BT is still transiently unavailable, it keeps waiting without wiping readings.
+        let due = cold.next_bt_poll.unwrap();
+        let mut polled = false;
+        cold.run_bt_tick_with(
+            due,
+            &store,
+            &notify,
+            || None,
+            |_, _| {
+                polled = true;
+                true
+            },
+        );
+        assert!(!polled);
+        assert!(cold.bt_topology_retry);
+        assert!(cold.next_bt_poll.is_some());
+        assert_eq!(store.snapshot(now).0.len(), 1);
+
+        // When the next retry succeeds with Some(true), it clears bt_topology_retry and polls immediately.
+        let due2 = cold.next_bt_poll.unwrap();
+        cold.run_bt_tick_with(
+            due2,
+            &store,
+            &notify,
+            || Some(true),
+            |_, _| {
+                polled = true;
+                true
+            },
+        );
+        assert!(polled);
+        assert!(cold.bt_present);
+        assert!(!cold.bt_topology_retry);
+        assert!(cold.next_bt_poll.is_some());
+
+        // Explicit Some(false) clears bt_present, stops polling, and forgets "win:" readings.
+        cold.reconcile_bt(Some(false), now, &store, &notify);
+        assert!(!cold.bt_present);
+        assert!(!cold.bt_topology_retry);
+        assert!(cold.next_bt_poll.is_none());
+        assert_eq!(notify_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(store.snapshot(now).0[0].0, "none");
     }
 
     #[test]

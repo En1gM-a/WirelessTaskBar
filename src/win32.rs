@@ -135,21 +135,25 @@ pub fn device_ids(class_guid: Option<&str>) -> Option<Vec<String>> {
     } else {
         CM_GETIDLIST_FILTER_PRESENT
     };
-    let mut len: u32 = 0;
-    let ret = unsafe { CM_Get_Device_ID_List_SizeW(&mut len, filter_ptr, flags) };
-    if ret != CR_SUCCESS {
-        return None;
+    for _ in 0..4 {
+        let mut len: u32 = 0;
+        let ret = unsafe { CM_Get_Device_ID_List_SizeW(&mut len, filter_ptr, flags) };
+        if ret != CR_SUCCESS {
+            return None;
+        }
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let mut buf = vec![0u16; len as usize];
+        let ret = unsafe { CM_Get_Device_ID_ListW(filter_ptr, buf.as_mut_ptr(), len, flags) };
+        if ret == CR_SUCCESS {
+            return Some(split_multi_sz(&buf));
+        }
+        if ret != CR_BUFFER_SMALL {
+            return None;
+        }
     }
-    if len == 0 {
-        return Some(Vec::new());
-    }
-    let mut buf = vec![0u16; len as usize];
-    let ret = unsafe { CM_Get_Device_ID_ListW(filter_ptr, buf.as_mut_ptr(), len, flags) };
-    if ret == CR_SUCCESS {
-        Some(split_multi_sz(&buf))
-    } else {
-        None
-    }
+    None
 }
 
 pub fn locate_devnode(id: &str) -> Option<u32> {
@@ -165,23 +169,27 @@ pub fn locate_devnode(id: &str) -> Option<u32> {
 
 pub fn devnode_prop(dev: u32, key: &DEVPROPKEY) -> Option<Vec<u8>> {
     let mut prop_type: u32 = 0;
-    let mut size: u32 = 0;
-    let ret = unsafe {
-        CM_Get_DevNode_PropertyW(dev, key, &mut prop_type, ptr::null_mut(), &mut size, 0)
-    };
-    if (ret != CR_BUFFER_SMALL && ret != CR_SUCCESS) || size == 0 {
-        return None;
+    for _ in 0..4 {
+        let mut size: u32 = 0;
+        let ret = unsafe {
+            CM_Get_DevNode_PropertyW(dev, key, &mut prop_type, ptr::null_mut(), &mut size, 0)
+        };
+        if (ret != CR_BUFFER_SMALL && ret != CR_SUCCESS) || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let ret = unsafe {
+            CM_Get_DevNode_PropertyW(dev, key, &mut prop_type, buf.as_mut_ptr(), &mut size, 0)
+        };
+        if ret == CR_SUCCESS {
+            buf.truncate(size as usize);
+            return Some(buf);
+        }
+        if ret != CR_BUFFER_SMALL {
+            return None;
+        }
     }
-    let mut buf = vec![0u8; size as usize];
-    let ret = unsafe {
-        CM_Get_DevNode_PropertyW(dev, key, &mut prop_type, buf.as_mut_ptr(), &mut size, 0)
-    };
-    if ret == CR_SUCCESS {
-        buf.truncate(size as usize);
-        Some(buf)
-    } else {
-        None
-    }
+    None
 }
 
 pub fn open_hid(path: &str, access: u32, overlapped: bool) -> Option<Handle> {

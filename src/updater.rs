@@ -684,10 +684,14 @@ fn os_to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-pub fn swap_executable(current_exe: &Path, new_exe: &Path) -> io::Result<()> {
+fn old_exe_path(current_exe: &Path) -> PathBuf {
     let mut old_os = current_exe.as_os_str().to_os_string();
     old_os.push(".old");
-    let old_exe = PathBuf::from(old_os);
+    PathBuf::from(old_os)
+}
+
+pub fn swap_executable(current_exe: &Path, new_exe: &Path) -> io::Result<()> {
+    let old_exe = old_exe_path(current_exe);
 
     match fs::remove_file(&old_exe) {
         Ok(()) => {}
@@ -711,6 +715,16 @@ pub fn swap_executable(current_exe: &Path, new_exe: &Path) -> io::Result<()> {
         return Err(err);
     }
 
+    Ok(())
+}
+
+pub fn rollback_executable(current_exe: &Path) -> io::Result<()> {
+    let old_exe = old_exe_path(current_exe);
+    let old_w = os_to_wide(old_exe.as_os_str());
+    let cur_w = os_to_wide(current_exe.as_os_str());
+    if unsafe { MoveFileExW(old_w.as_ptr(), cur_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -868,6 +882,14 @@ fn query_content_length(request: &WinHttpHandle) -> Option<u64> {
     if ok != 0 { Some(size) } else { None }
 }
 
+fn is_valid_etag(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
+fn is_expected_api_url(url: &str) -> bool {
+    parse_https_url(url).is_some_and(|u| u.host.eq_ignore_ascii_case(RELEASES_HOST))
+}
+
 fn query_etag(request: &WinHttpHandle) -> Option<String> {
     let mut bytes: u32 = 0;
     let ok = unsafe {
@@ -900,11 +922,7 @@ fn query_etag(request: &WinHttpHandle) -> Option<String> {
     }
     let units = (read_bytes as usize / 2).min(buf.len());
     let etag = from_wide(&buf[..units]);
-    if etag.is_empty() || etag.contains(['\r', '\n']) {
-        None
-    } else {
-        Some(etag)
-    }
+    is_valid_etag(&etag).then_some(etag)
 }
 
 fn query_final_url(request: &WinHttpHandle) -> io::Result<String> {
@@ -970,7 +988,7 @@ fn winhttp_get_release() -> io::Result<ReleaseFetch> {
     let mut headers = String::from("Accept: application/vnd.github+json\r\n");
     if let Ok(guard) = ETAG_CACHE.lock() {
         if let Some(etag) = guard.as_deref() {
-            if !etag.contains(['\r', '\n']) {
+            if is_valid_etag(etag) {
                 headers.push_str("If-None-Match: ");
                 headers.push_str(etag);
                 headers.push_str("\r\n");
@@ -986,19 +1004,17 @@ fn winhttp_get_release() -> io::Result<ReleaseFetch> {
     )?;
     let request = &http.request;
 
+    let final_url = query_final_url(request)?;
+    if !is_expected_api_url(&final_url) {
+        return Err(io::Error::other("unexpected API redirect host"));
+    }
+
     let status = query_status_code(request)?;
     if status == 304 {
         return Ok(ReleaseFetch::UpToDate);
     }
     if status != 200 {
         return Err(io::Error::other(format!("unexpected HTTP status {status}")));
-    }
-
-    let final_url = query_final_url(request)?;
-    let valid_api_host = parse_https_url(&final_url)
-        .is_some_and(|u| u.host.eq_ignore_ascii_case(RELEASES_HOST));
-    if !valid_api_host {
-        return Err(io::Error::other("unexpected API redirect host"));
     }
 
     let etag = query_etag(request);
@@ -1200,11 +1216,27 @@ fn run_update_check(manual: bool, hwnd: isize) {
     }
 }
 
-pub fn spawn_update_check(manual: bool, hwnd: isize) {
-    if CHECKING
+fn try_claim_update_check(
+    checking: &AtomicBool,
+    manual: bool,
+    on_busy: impl FnOnce(&str),
+) -> bool {
+    if checking
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        if manual {
+            on_busy("Update check already in progress.");
+        }
+        return false;
+    }
+    true
+}
+
+pub fn spawn_update_check(manual: bool, hwnd: isize) {
+    if !try_claim_update_check(&CHECKING, manual, |msg| {
+        post_balloon(hwnd, "WirelessTaskBar".into(), msg.into());
+    }) {
         return;
     }
     let guard = CheckingGuard(&CHECKING);
@@ -1526,5 +1558,78 @@ mod tests {
         }));
         assert!(res.is_err());
         assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn rollback_executable_restores_old_over_current() {
+        let dir = unique_temp_dir("wtb_rollback_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cur = dir.join("WirelessTaskBar.exe");
+        let old = dir.join("WirelessTaskBar.exe.old");
+        std::fs::write(&cur, b"MZbroken_new").unwrap();
+        std::fs::write(&old, b"MZworking_old").unwrap();
+
+        rollback_executable(&cur).expect("rollback succeeds");
+        assert_eq!(std::fs::read(&cur).unwrap(), b"MZworking_old");
+        assert!(!old.exists());
+
+        // Missing .old must return an error rather than panicking
+        assert!(rollback_executable(&cur).is_err());
+        assert_eq!(std::fs::read(&cur).unwrap(), b"MZworking_old");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn etag_validation_rejects_empty_and_ascii_control_bytes() {
+        assert!(is_valid_etag("\"abc123\""));
+        assert!(is_valid_etag("W/\"etag-v1\""));
+        assert!(!is_valid_etag(""));
+        assert!(!is_valid_etag("\"abc\"\r\nX-Evil: 1"));
+        assert!(!is_valid_etag("\"abc\"\0def"));
+        assert!(!is_valid_etag("\"abc\"\tdef"));
+        assert!(!is_valid_etag("\"abc\"\x1fdef"));
+        assert!(!is_valid_etag("\"abc\"\x7fdef"));
+    }
+
+    #[test]
+    fn api_final_url_check_requires_https_and_releases_host() {
+        assert!(is_expected_api_url(
+            "https://api.github.com/repos/En1gM-a/WirelessTaskBar/releases/latest"
+        ));
+        assert!(is_expected_api_url(
+            "https://API.GITHUB.COM:443/repos/En1gM-a/WirelessTaskBar/releases/latest"
+        ));
+        assert!(!is_expected_api_url(
+            "http://api.github.com/repos/En1gM-a/WirelessTaskBar/releases/latest"
+        ));
+        assert!(!is_expected_api_url("https://evil.com/releases/latest"));
+        assert!(!is_expected_api_url(
+            "https://api.github.com@evil.com/releases/latest"
+        ));
+    }
+
+    #[test]
+    fn try_claim_update_check_reports_busy_only_for_manual_clicks() {
+        let busy = AtomicBool::new(true);
+        let mut msg: Option<String> = None;
+        assert!(!try_claim_update_check(&busy, false, |s| {
+            msg = Some(s.into());
+        }));
+        assert_eq!(msg, None);
+
+        assert!(!try_claim_update_check(&busy, true, |s| {
+            msg = Some(s.into());
+        }));
+        assert_eq!(msg.as_deref(), Some("Update check already in progress."));
+
+        let idle = AtomicBool::new(false);
+        let mut idle_msg: Option<String> = None;
+        assert!(try_claim_update_check(&idle, true, |s| {
+            idle_msg = Some(s.into());
+        }));
+        assert!(idle.load(Ordering::Acquire));
+        assert_eq!(idle_msg, None);
     }
 }

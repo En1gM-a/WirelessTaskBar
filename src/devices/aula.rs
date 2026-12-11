@@ -38,8 +38,11 @@ pub fn poll_aula(paths: &[String], stop: HANDLE, store: &ReadingStore, notify: &
     let mut found_collection = false;
 
     for path in paths {
-        if !is_aula_path(path) || super::is_stopped(stop_ev) {
+        if !is_aula_path(path) {
             continue;
+        }
+        if super::is_stopped(stop_ev) {
+            return;
         }
         let Some(reader) = win32::open_hid(path, GENERIC_READ | GENERIC_WRITE, true) else {
             continue;

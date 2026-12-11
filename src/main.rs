@@ -8,8 +8,9 @@ mod updater;
 mod win32;
 
 use std::mem::size_of;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Devices::HumanInterfaceDevice::HIDP_VALUE_CAPS;
 use windows_sys::Win32::Foundation::HWND;
@@ -83,9 +84,42 @@ fn main() {
         drop(_gdip);
         drop(instance_mutex);
         if let Some(ref exe) = current_exe {
-            let _ = win32::spawn_exe(exe, "--updated");
+            let _ = relaunch_after_update(exe);
         }
     }
+}
+
+fn relaunch_after_update(exe: &Path) -> bool {
+    relaunch_with(
+        exe,
+        win32::spawn_exe,
+        updater::rollback_executable,
+        std::thread::sleep,
+    )
+}
+
+fn relaunch_with<S, R, W>(exe: &Path, mut spawn: S, mut rollback: R, mut sleep: W) -> bool
+where
+    S: FnMut(&Path, &str) -> bool,
+    R: FnMut(&Path) -> std::io::Result<()>,
+    W: FnMut(Duration),
+{
+    const MAX_ATTEMPTS: usize = 5;
+    const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+    for attempt in 0..MAX_ATTEMPTS {
+        if spawn(exe, "--updated") {
+            return true;
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            sleep(RETRY_DELAY);
+        }
+    }
+
+    if rollback(exe).is_ok() {
+        return spawn(exe, "");
+    }
+    false
 }
 
 fn self_test_shark() -> bool {
@@ -294,10 +328,95 @@ fn self_test() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::self_test;
+    use super::{relaunch_with, self_test};
+    use std::path::Path;
+    use std::time::Duration;
 
     #[test]
     fn selftest_passes_all_cases() {
         assert!(self_test());
+    }
+
+    #[test]
+    fn relaunch_succeeds_on_retry_without_rollback() {
+        let exe = Path::new(r"C:\test\WirelessTaskBar.exe");
+        let mut spawn_args = Vec::new();
+        let mut sleeps = Vec::new();
+        let mut rollbacks = 0usize;
+
+        let ok = relaunch_with(
+            exe,
+            |path, args| {
+                assert_eq!(path, exe);
+                spawn_args.push(args.to_string());
+                // Fail attempts 0 and 1; succeed on retry #2 (attempt 2).
+                spawn_args.len() == 3
+            },
+            |_| {
+                rollbacks += 1;
+                Ok(())
+            },
+            |d| sleeps.push(d),
+        );
+
+        assert!(ok);
+        assert_eq!(spawn_args, vec!["--updated", "--updated", "--updated"]);
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(100), Duration::from_millis(100)]
+        );
+        assert_eq!(rollbacks, 0);
+    }
+
+    #[test]
+    fn relaunch_rolls_back_and_spawns_old_exe_after_five_failures() {
+        let exe = Path::new(r"C:\test\WirelessTaskBar.exe");
+        let mut spawn_args = Vec::new();
+        let mut sleeps = Vec::new();
+        let mut rollbacks = 0usize;
+
+        let ok = relaunch_with(
+            exe,
+            |path, args| {
+                assert_eq!(path, exe);
+                spawn_args.push(args.to_string());
+                args.is_empty()
+            },
+            |path| {
+                assert_eq!(path, exe);
+                rollbacks += 1;
+                Ok(())
+            },
+            |d| sleeps.push(d),
+        );
+
+        assert!(ok);
+        assert_eq!(
+            spawn_args,
+            vec![
+                "--updated",
+                "--updated",
+                "--updated",
+                "--updated",
+                "--updated",
+                ""
+            ]
+        );
+        assert_eq!(sleeps, vec![Duration::from_millis(100); 4]);
+        assert_eq!(rollbacks, 1);
+
+        // If rollback fails, do not attempt spawning the un-rolled-back exe without --updated.
+        let mut failed_spawn_args = Vec::new();
+        let ok_when_rollback_fails = relaunch_with(
+            exe,
+            |_, args| {
+                failed_spawn_args.push(args.to_string());
+                false
+            },
+            |_| Err(std::io::Error::other("missing .old")),
+            |_| {},
+        );
+        assert!(!ok_when_rollback_fails);
+        assert_eq!(failed_spawn_args, vec!["--updated"; 5]);
     }
 }

@@ -128,8 +128,8 @@ pub fn pick_bluetooth(nodes: &[BtNode], now: Instant) -> HashMap<String, Reading
     out
 }
 
-pub fn has_bluetooth_devices() -> bool {
-    win32::device_ids(Some(BLUETOOTH_CLASS_STR)).is_some_and(|ids| !ids.is_empty())
+pub fn has_bluetooth_devices() -> Option<bool> {
+    win32::device_ids(Some(BLUETOOTH_CLASS_STR)).map(|ids| !ids.is_empty())
 }
 
 pub(crate) fn forget_all(store: &ReadingStore, notify: &dyn Fn()) {
