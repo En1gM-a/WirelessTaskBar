@@ -1,9 +1,7 @@
 use std::borrow::Cow;
-use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Mutex;
@@ -28,7 +26,7 @@ use windows_sys::Win32::Security::Cryptography::{
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 
 use crate::tray::{post_balloon, post_relaunch};
-use crate::win32::{from_wide, to_wide};
+use crate::win32::{from_wide, old_exe_path, os_to_wide, to_wide};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -43,6 +41,9 @@ const CONNECT_TIMEOUT_MS: i32 = 10_000;
 const RW_TIMEOUT_MS: i32 = 30_000;
 
 static CHECKING: AtomicBool = AtomicBool::new(false);
+static EXITING: AtomicBool = AtomicBool::new(false);
+static SWAP_COMPLETED: AtomicBool = AtomicBool::new(false);
+static SWAP_LOCK: Mutex<()> = Mutex::new(());
 static ETAG_CACHE: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -680,16 +681,6 @@ pub fn sha256_bytes(data: &[u8]) -> Option<String> {
     hasher.finish()
 }
 
-fn os_to_wide(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
-}
-
-fn old_exe_path(current_exe: &Path) -> PathBuf {
-    let mut old_os = current_exe.as_os_str().to_os_string();
-    old_os.push(".old");
-    PathBuf::from(old_os)
-}
-
 pub fn swap_executable(current_exe: &Path, new_exe: &Path) -> io::Result<()> {
     let old_exe = old_exe_path(current_exe);
 
@@ -948,26 +939,33 @@ fn query_final_url(request: &WinHttpHandle) -> io::Result<String> {
     Ok(from_wide(&buf[..units]))
 }
 
+struct WinHttpReader<'a>(&'a WinHttpHandle);
+
+impl Read for WinHttpReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        let mut read: u32 = 0;
+        if unsafe { WinHttpReadData(self.0.0, buf.as_mut_ptr().cast(), len, &mut read) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(read as usize)
+    }
+}
+
 fn read_response_bytes(request: &WinHttpHandle, limit: usize) -> io::Result<Vec<u8>> {
+    let mut reader = WinHttpReader(request);
     let mut out = Vec::new();
     let mut chunk = [0u8; 16_384];
     loop {
-        let mut read: u32 = 0;
-        if unsafe {
-            WinHttpReadData(
-                request.0,
-                chunk.as_mut_ptr().cast(),
-                chunk.len() as u32,
-                &mut read,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if read == 0 {
-            break;
-        }
-        let n = read as usize;
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if out.len().saturating_add(n) > limit {
             return Err(io::Error::other("response exceeds size limit"));
         }
@@ -1048,35 +1046,12 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn winhttp_download_to_file(
-    url: &str,
+fn verify_stream_to_file<R: Read>(
+    reader: &mut R,
     dest: &Path,
     expected_sha256: Option<&str>,
+    max_bytes: u64,
 ) -> io::Result<()> {
-    if !validate_download_url(url, false) {
-        return Err(io::Error::other("disallowed download URL"));
-    }
-    let parsed = parse_https_url(url).ok_or_else(|| io::Error::other("invalid download URL"))?;
-
-    let http = winhttp_open_get(parsed.host, parsed.port, &parsed.path_and_query, None)?;
-    let request = &http.request;
-
-    let status = query_status_code(request)?;
-    if status != 200 {
-        return Err(io::Error::other(format!("unexpected download HTTP status {status}")));
-    }
-
-    let final_url = query_final_url(request)?;
-    if !validate_download_url(&final_url, true) {
-        return Err(io::Error::other("disallowed redirected download URL"));
-    }
-
-    if let Some(cl) = query_content_length(request) {
-        if cl > MAX_DOWNLOAD_BYTES {
-            return Err(io::Error::other("download exceeds content-length cap"));
-        }
-    }
-
     let mut hasher =
         Sha256Hasher::new().ok_or_else(|| io::Error::other("BCrypt SHA-256 init failed"))?;
     let mut temp_guard = TempFileGuard::new(dest.to_path_buf());
@@ -1089,27 +1064,17 @@ fn winhttp_download_to_file(
         let mut header_len: usize = 0;
 
         loop {
-            let mut read: u32 = 0;
-            if unsafe {
-                WinHttpReadData(
-                    request.0,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &mut read,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if read == 0 {
-                break;
-            }
-            let n = read as usize;
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             total = total
                 .checked_add(n as u64)
                 .ok_or_else(|| io::Error::other("download size overflow"))?;
-            if total > MAX_DOWNLOAD_BYTES {
-                return Err(io::Error::other("download exceeds 150 MB cap"));
+            if total > max_bytes {
+                return Err(io::Error::other("download exceeds size cap"));
             }
 
             let chunk = &buf[..n];
@@ -1147,9 +1112,78 @@ fn winhttp_download_to_file(
     Ok(())
 }
 
+fn winhttp_download_to_file(
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+) -> io::Result<()> {
+    if !validate_download_url(url, false) {
+        return Err(io::Error::other("disallowed download URL"));
+    }
+    let parsed = parse_https_url(url).ok_or_else(|| io::Error::other("invalid download URL"))?;
+
+    let http = winhttp_open_get(parsed.host, parsed.port, &parsed.path_and_query, None)?;
+    let request = &http.request;
+
+    let status = query_status_code(request)?;
+    if status != 200 {
+        return Err(io::Error::other(format!("unexpected download HTTP status {status}")));
+    }
+
+    let final_url = query_final_url(request)?;
+    if !validate_download_url(&final_url, true) {
+        return Err(io::Error::other("disallowed redirected download URL"));
+    }
+
+    if let Some(cl) = query_content_length(request) {
+        if cl > MAX_DOWNLOAD_BYTES {
+            return Err(io::Error::other("download exceeds content-length cap"));
+        }
+    }
+
+    let mut reader = WinHttpReader(request);
+    verify_stream_to_file(&mut reader, dest, expected_sha256, MAX_DOWNLOAD_BYTES)
+}
+
 enum UpdateOutcome {
     UpToDate,
     Updated,
+    AbortedForExit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwapGateOutcome {
+    Swapped,
+    AbortedForExit,
+}
+
+fn try_gated_swap(
+    exiting: &AtomicBool,
+    swap_completed: &AtomicBool,
+    swap_lock: &Mutex<()>,
+    swap: impl FnOnce() -> io::Result<()>,
+) -> io::Result<SwapGateOutcome> {
+    let _guard = swap_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if exiting.load(Ordering::Acquire) {
+        return Ok(SwapGateOutcome::AbortedForExit);
+    }
+    swap()?;
+    swap_completed.store(true, Ordering::Release);
+    Ok(SwapGateOutcome::Swapped)
+}
+
+fn finish_for_exit_with(
+    exiting: &AtomicBool,
+    swap_completed: &AtomicBool,
+    swap_lock: &Mutex<()>,
+) -> bool {
+    exiting.store(true, Ordering::Release);
+    let _guard = swap_lock.lock().unwrap_or_else(|e| e.into_inner());
+    swap_completed.load(Ordering::Acquire)
+}
+
+pub fn finish_for_exit() -> bool {
+    finish_for_exit_with(&EXITING, &SWAP_COMPLETED, &SWAP_LOCK)
 }
 
 fn check_and_apply_update() -> io::Result<UpdateOutcome> {
@@ -1178,10 +1212,15 @@ fn check_and_apply_update() -> io::Result<UpdateOutcome> {
 
     let mut new_guard = TempFileGuard::new(new_exe.clone());
     winhttp_download_to_file(&info.download_url, &new_exe, info.sha256.as_deref())?;
-    swap_executable(&current_exe, &new_exe)?;
-    new_guard.disarm();
-
-    Ok(UpdateOutcome::Updated)
+    match try_gated_swap(&EXITING, &SWAP_COMPLETED, &SWAP_LOCK, || {
+        swap_executable(&current_exe, &new_exe)
+    })? {
+        SwapGateOutcome::Swapped => {
+            new_guard.disarm();
+            Ok(UpdateOutcome::Updated)
+        }
+        SwapGateOutcome::AbortedForExit => Ok(UpdateOutcome::AbortedForExit),
+    }
 }
 
 struct CheckingGuard<'a>(&'a AtomicBool);
@@ -1195,6 +1234,7 @@ impl Drop for CheckingGuard<'_> {
 fn run_update_check(manual: bool, hwnd: isize) {
     match check_and_apply_update() {
         Ok(UpdateOutcome::Updated) => post_relaunch(hwnd),
+        Ok(UpdateOutcome::AbortedForExit) => {}
         Ok(UpdateOutcome::UpToDate) => {
             if manual {
                 post_balloon(
@@ -1631,5 +1671,116 @@ mod tests {
         }));
         assert!(idle.load(Ordering::Acquire));
         assert_eq!(idle_msg, None);
+    }
+
+    #[test]
+    fn exit_gate_skips_swap_when_exiting_and_waits_for_inflight_swap() {
+        let exiting = AtomicBool::new(true);
+        let swap_completed = AtomicBool::new(false);
+        let swap_lock = Mutex::new(());
+        let mut called = false;
+
+        let res = try_gated_swap(&exiting, &swap_completed, &swap_lock, || {
+            called = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(res, SwapGateOutcome::AbortedForExit);
+        assert!(!called);
+        assert!(!swap_completed.load(Ordering::Acquire));
+        assert!(!finish_for_exit_with(&exiting, &swap_completed, &swap_lock));
+
+        // When not exiting and swap fails, swap_completed stays false.
+        let exiting_ok = AtomicBool::new(false);
+        let completed_fail = AtomicBool::new(false);
+        let lock_fail = Mutex::new(());
+        assert!(
+            try_gated_swap(&exiting_ok, &completed_fail, &lock_fail, || {
+                Err(io::Error::other("rename failed"))
+            })
+            .is_err()
+        );
+        assert!(!completed_fail.load(Ordering::Acquire));
+
+        // Simulate in-flight swap while finish_for_exit_with waits on the lock.
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        let exiting_race = Arc::new(AtomicBool::new(false));
+        let completed_race = Arc::new(AtomicBool::new(false));
+        let lock_race = Arc::new(Mutex::new(()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+
+        let e_bg = Arc::clone(&exiting_race);
+        let c_bg = Arc::clone(&completed_race);
+        let l_bg = Arc::clone(&lock_race);
+        let t = std::thread::spawn(move || {
+            try_gated_swap(&e_bg, &c_bg, &l_bg, || {
+                entered_tx.send(()).unwrap();
+                proceed_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap()
+        });
+
+        entered_rx.recv().unwrap();
+        let e_exit = Arc::clone(&exiting_race);
+        let c_exit = Arc::clone(&completed_race);
+        let l_exit = Arc::clone(&lock_race);
+        let exit_thread =
+            std::thread::spawn(move || finish_for_exit_with(&e_exit, &c_exit, &l_exit));
+
+        // Give exit_thread a moment to set EXITING and block on SWAP_LOCK, then let swap finish.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        proceed_tx.send(()).unwrap();
+
+        assert_eq!(t.join().unwrap(), SwapGateOutcome::Swapped);
+        assert!(exit_thread.join().unwrap());
+    }
+
+    #[test]
+    fn verify_stream_to_file_enforces_all_trust_boundaries() {
+        let dir = unique_temp_dir("wtb_verify_stream_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("WirelessTaskBar.exe.new");
+
+        // (a) Valid MZ + matching SHA-256 succeeds and keeps the file
+        let valid_payload = b"MZvalid_pe_payload_bytes";
+        let valid_sha = sha256_bytes(valid_payload).expect("sha256");
+        let mut cursor = io::Cursor::new(valid_payload);
+        verify_stream_to_file(&mut cursor, &dest, Some(&valid_sha), 1024).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), valid_payload);
+        std::fs::remove_file(&dest).unwrap();
+
+        // (b) Bad magic header (PK...) fails and deletes .new
+        let bad_magic = b"PK\x03\x04not_an_exe";
+        let bad_magic_sha = sha256_bytes(bad_magic).expect("sha256");
+        let mut cursor = io::Cursor::new(bad_magic);
+        assert!(verify_stream_to_file(&mut cursor, &dest, Some(&bad_magic_sha), 1024).is_err());
+        assert!(!dest.exists());
+
+        // (c) Truncated (< 2 bytes) fails and deletes .new
+        for truncated in [&b""[..], &b"M"[..]] {
+            let mut cursor = io::Cursor::new(truncated);
+            assert!(verify_stream_to_file(&mut cursor, &dest, None, 1024).is_err());
+            assert!(!dest.exists());
+        }
+
+        // (d) Stream exceeding max_bytes fails and deletes .new
+        let mut cursor = io::Cursor::new(valid_payload);
+        let too_small_cap = (valid_payload.len() - 1) as u64;
+        assert!(
+            verify_stream_to_file(&mut cursor, &dest, Some(&valid_sha), too_small_cap).is_err()
+        );
+        assert!(!dest.exists());
+
+        // (e) SHA-256 mismatch fails and deletes .new
+        let wrong_sha = "0".repeat(64);
+        let mut cursor = io::Cursor::new(valid_payload);
+        assert!(verify_stream_to_file(&mut cursor, &dest, Some(&wrong_sha), 1024).is_err());
+        assert!(!dest.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

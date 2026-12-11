@@ -79,8 +79,9 @@ fn main() {
             devices::DeviceCoordinator::start(store_for_coord, notify)
         },
     );
+    let swapped = updater::finish_for_exit();
 
-    if relaunch {
+    if relaunch || swapped {
         drop(_gdip);
         drop(instance_mutex);
         if let Some(ref exe) = current_exe {

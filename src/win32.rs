@@ -77,8 +77,14 @@ pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn os_to_wide(s: &OsStr) -> Vec<u16> {
+pub fn os_to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn old_exe_path(current_exe: &Path) -> PathBuf {
+    let mut old_os = current_exe.as_os_str().to_os_string();
+    old_os.push(".old");
+    PathBuf::from(old_os)
 }
 
 pub fn from_wide(buf: &[u16]) -> String {
@@ -589,9 +595,7 @@ pub fn acquire_single_instance(retry_ms: u32) -> Option<Handle> {
 }
 
 pub fn cleanup_old_exe(current_exe: &Path) {
-    let mut old_os = current_exe.as_os_str().to_os_string();
-    old_os.push(".old");
-    let old_path = PathBuf::from(old_os);
+    let old_path = old_exe_path(current_exe);
     if !old_path.exists() {
         return;
     }

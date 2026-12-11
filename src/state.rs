@@ -143,6 +143,13 @@ impl ReadingStore {
             .is_some()
     }
 
+    pub fn retain_prefix(&self, prefix: &str, keep: impl Fn(&str) -> bool) -> bool {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|k, _| !k.starts_with(prefix) || keep(k));
+        map.len() != before
+    }
+
     pub fn replace_prefix(
         &self,
         prefix: &str,
@@ -227,13 +234,16 @@ pub fn tray_uid(key: &str) -> u32 {
     if h < 2 { h + 2 } else { h }
 }
 
-pub fn encode_tip_128(s: &str) -> [u16; 128] {
-    let mut buf = [0u16; 128];
+pub fn encode_utf16_z<const N: usize>(s: &str) -> [u16; N] {
+    let mut buf = [0u16; N];
+    if N == 0 {
+        return buf;
+    }
     let mut i = 0;
     for ch in s.chars() {
         let mut tmp = [0u16; 2];
         let units = ch.encode_utf16(&mut tmp);
-        if i + units.len() > 127 {
+        if i + units.len() > N - 1 {
             break;
         }
         buf[i..i + units.len()].copy_from_slice(units);
@@ -350,13 +360,46 @@ mod tests {
     }
 
     #[test]
-    fn encode_tip_128_preserves_utf16_surrogate_boundaries() {
+    fn encode_utf16_z_preserves_surrogate_boundaries_for_tray_sizes() {
+        assert_eq!(encode_utf16_z::<0>("abc"), [0u16; 0]);
+
         // 126 ASCII chars + 1 emoji (2 UTF-16 code units = 128 > 127) must drop the whole emoji, not split it
-        let s = format!("{}🎧", "a".repeat(126));
-        let buf = encode_tip_128(&s);
-        assert_eq!(buf[126], 0);
-        assert_eq!(buf[127], 0);
-        assert_eq!(String::from_utf16(&buf[..126]).unwrap(), "a".repeat(126));
+        let s128 = format!("{}🎧", "a".repeat(126));
+        let buf128 = encode_utf16_z::<128>(&s128);
+        assert_eq!(buf128[126], 0);
+        assert_eq!(buf128[127], 0);
+        assert_eq!(String::from_utf16(&buf128[..126]).unwrap(), "a".repeat(126));
+
+        let title_src = format!("{}🎧", "t".repeat(62));
+        let title = encode_utf16_z::<64>(&title_src);
+        assert_eq!(title[62], 0);
+        assert_eq!(title[63], 0);
+        assert_eq!(String::from_utf16(&title[..62]).unwrap(), "t".repeat(62));
+
+        let body_src = format!("{}🔋", "b".repeat(254));
+        let body = encode_utf16_z::<256>(&body_src);
+        assert_eq!(body[254], 0);
+        assert_eq!(body[255], 0);
+        assert_eq!(String::from_utf16(&body[..254]).unwrap(), "b".repeat(254));
+    }
+
+    #[test]
+    fn retain_prefix_removes_only_unkept_matching_entries() {
+        let store = ReadingStore::new();
+        let t0 = Instant::now();
+        let fresh = Duration::from_secs(60);
+
+        store.report("logi:a:1", "A".into(), DeviceKind::Mouse, 50, false, fresh, t0);
+        store.report("logi:b:1", "B".into(), DeviceKind::Mouse, 60, false, fresh, t0);
+        store.report("shark", "S".into(), DeviceKind::Mouse, 70, false, fresh, t0);
+
+        assert!(!store.retain_prefix("logi:", |_| true));
+        assert!(store.retain_prefix("logi:", |k| k == "logi:a:1"));
+        assert!(!store.retain_prefix("logi:", |k| k == "logi:a:1"));
+
+        let (items, _) = store.snapshot(t0);
+        let keys: Vec<&str> = items.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["logi:a:1", "shark"]);
     }
 
     #[test]

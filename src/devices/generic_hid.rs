@@ -272,7 +272,9 @@ impl GenericHidCache {
             .iter()
             .map(|p| format!("hid:{}", path_base(p)))
             .collect();
-        super::forget_prefix_not_in(store, "hid:", |k| live_keys.contains(k), notify);
+        if store.retain_prefix("hid:", |k| live_keys.contains(k)) {
+            notify();
+        }
     }
 
     pub fn poll(&self, store: &ReadingStore, notify: &dyn Fn()) {

@@ -23,16 +23,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowLongPtrW, HDEVNOTIFY, HICON, HMENU, KillTimer, MF_STRING, MSG,
     PBT_APMRESUMEAUTOMATIC, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterDeviceNotificationW, RegisterWindowMessageW, SM_CXSMICON,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnregisterClassW,
-    UnregisterDeviceNotification, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    SPI_SETLOGICALDPIOVERRIDE, SPI_SETNONCLIENTMETRICS, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, UnregisterClassW, UnregisterDeviceNotification, WM_APP,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCCREATE,
+    WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::devices::DeviceCoordinator;
 use crate::icon::render_tray_icon;
-use crate::state::{IconDesc, ReadingStore, encode_tip_128, tray_uid};
+use crate::state::{IconDesc, ReadingStore, encode_utf16_z, tray_uid};
 use crate::win32;
 
 pub const WM_TRAYICON: u32 = WM_APP + 1;
@@ -45,11 +46,14 @@ const TIMER_PIN: usize = 2;
 const TIMER_DEVCHANGE: usize = 3;
 const TIMER_UPDATE: usize = 4;
 const TIMER_INITIAL_BALLOON: usize = 5;
+const TIMER_RETRY_ADD: usize = 6;
 
 const DEVCHANGE_DEBOUNCE_MS: u32 = 500;
 const UPDATE_STARTUP_DELAY_MS: u32 = 15_000;
 const UPDATE_INTERVAL_MS: u32 = 86_400_000;
 const INITIAL_BALLOON_GRACE_MS: u32 = 2_500;
+const RETRY_ADD_DELAY_MS: u32 = 2_000;
+const MAX_RETRY_ADD_ATTEMPTS: u8 = 15;
 
 const IDM_CHECK_UPDATE: usize = 1001;
 const IDM_EXIT: usize = 1002;
@@ -116,26 +120,16 @@ pub fn post_relaunch(hwnd: isize) {
     }
 }
 
-fn encode_utf16_z<const N: usize>(s: &str) -> [u16; N] {
-    let mut buf = [0u16; N];
-    if N == 0 {
-        return buf;
-    }
-    let mut i = 0;
-    for ch in s.chars() {
-        let mut tmp = [0u16; 2];
-        let units = ch.encode_utf16(&mut tmp);
-        if i + units.len() > N - 1 {
-            break;
-        }
-        buf[i..i + units.len()].copy_from_slice(units);
-        i += units.len();
-    }
-    buf
-}
-
 fn clamp_stale_delay_ms(delay: Option<Duration>) -> Option<u32> {
     delay.map(|d| d.as_millis().clamp(1_000, i32::MAX as u128) as u32)
+}
+
+fn next_retry_add_delay_ms(attempts: u8) -> Option<u32> {
+    (attempts < MAX_RETRY_ADD_ATTEMPTS).then_some(RETRY_ADD_DELAY_MS)
+}
+
+fn is_icon_size_setting_change(wparam: WPARAM) -> bool {
+    wparam == SPI_SETNONCLIENTMETRICS as WPARAM || wparam == SPI_SETLOGICALDPIOVERRIDE as WPARAM
 }
 
 fn next_pin_delay_ms(stage: u8, pinned: bool) -> Option<(u8, u32)> {
@@ -223,19 +217,17 @@ fn new_notify_icon_data(hwnd: HWND, uid: u32) -> NOTIFYICONDATAW {
     nid
 }
 
-fn send_icon_update(hwnd: HWND, msg: u32, uid: u32, hicon: Option<HICON>, tip: &str) {
+fn send_icon_update(hwnd: HWND, msg: u32, uid: u32, hicon: Option<HICON>, tip: &str) -> bool {
     let mut nid = new_notify_icon_data(hwnd, uid);
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.szTip = encode_tip_128(tip);
+    nid.szTip = encode_utf16_z::<128>(tip);
     if let Some(icon) = hicon {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.hIcon = icon;
     } else {
         nid.uFlags = NIF_MESSAGE | NIF_TIP;
     }
-    unsafe {
-        Shell_NotifyIconW(msg, &nid);
-    }
+    unsafe { Shell_NotifyIconW(msg, &nid) != 0 }
 }
 
 fn delete_tray_icon(hwnd: HWND, uid: u32, hicon: HICON) {
@@ -267,6 +259,8 @@ struct TrayState {
     initial_balloon_armed: Cell<bool>,
     pending_balloon: RefCell<Option<(String, String)>>,
     pin_stage: Cell<Option<u8>>,
+    retry_add_attempts: Cell<u8>,
+    retry_timer_armed: Cell<bool>,
     syncing: Cell<bool>,
     resync_needed: Cell<bool>,
     recreate_needed: Cell<bool>,
@@ -300,6 +294,8 @@ impl TrayState {
             initial_balloon_armed: Cell::new(false),
             pending_balloon: RefCell::new(None),
             pin_stage: Cell::new(None),
+            retry_add_attempts: Cell::new(0),
+            retry_timer_armed: Cell::new(false),
             syncing: Cell::new(false),
             resync_needed: Cell::new(false),
             recreate_needed: Cell::new(false),
@@ -368,6 +364,41 @@ impl TrayState {
         }
     }
 
+    fn arm_retry_add_timer(&self) {
+        if self.retry_timer_armed.get() {
+            return;
+        }
+        let hwnd = self.hwnd.get();
+        if hwnd.is_null() {
+            return;
+        }
+        if let Some(delay_ms) = next_retry_add_delay_ms(self.retry_add_attempts.get()) {
+            self.retry_timer_armed.set(true);
+            unsafe {
+                SetTimer(hwnd, TIMER_RETRY_ADD, delay_ms, None);
+            }
+        }
+    }
+
+    fn reset_retry_add(&self) {
+        self.retry_add_attempts.set(0);
+        if self.retry_timer_armed.replace(false) {
+            let hwnd = self.hwnd.get();
+            if !hwnd.is_null() {
+                unsafe {
+                    KillTimer(hwnd, TIMER_RETRY_ADD);
+                }
+            }
+        }
+    }
+
+    fn on_retry_add_timer(&self) {
+        self.retry_timer_armed.set(false);
+        self.retry_add_attempts
+            .set(self.retry_add_attempts.get().saturating_add(1));
+        self.sync_icons();
+    }
+
     fn sync_icons(&self) {
         if self.syncing.get() {
             self.resync_needed.set(true);
@@ -378,7 +409,7 @@ impl TrayState {
         loop {
             self.resync_needed.set(false);
             if self.recreate_needed.replace(false) {
-                self.readd_all_icons();
+                self.prepare_taskbar_recreate();
             }
             self.sync_icons_once();
             if !self.resync_needed.get() && !self.recreate_needed.get() {
@@ -418,6 +449,7 @@ impl TrayState {
 
         // 2. Add new or update changed icons.
         let mut added_new = false;
+        let mut retry_needed = false;
         for (key, desc) in want {
             enum Action {
                 Skip,
@@ -448,34 +480,66 @@ impl TrayState {
                     let Some(hicon) = hicon else {
                         continue;
                     };
-                    self.icons.borrow_mut().insert(
-                        key,
-                        TrayIconEntry {
-                            uid,
-                            hicon,
-                            desc: desc.clone(),
-                            light,
-                            size,
-                        },
-                    );
-                    send_icon_update(hwnd, NIM_ADD, uid, Some(hicon), &desc.tip);
-                    added_new = true;
+                    if send_icon_update(hwnd, NIM_ADD, uid, Some(hicon), &desc.tip) {
+                        self.icons.borrow_mut().insert(
+                            key,
+                            TrayIconEntry {
+                                uid,
+                                hicon,
+                                desc,
+                                light,
+                                size,
+                            },
+                        );
+                        added_new = true;
+                    } else {
+                        unsafe {
+                            DestroyIcon(hicon);
+                        }
+                        retry_needed = true;
+                    }
                 }
                 Action::Modify(uid, old_hicon) => {
                     let new_hicon =
                         render_tray_icon(size, desc.kind.glyph(), desc.percent, desc.bar, light);
-                    let tip = desc.tip.clone();
-                    {
-                        let mut map = self.icons.borrow_mut();
-                        if let Some(entry) = map.get_mut(&key) {
-                            entry.apply_modify(new_hicon, desc, light, size);
+                    let modified = send_icon_update(hwnd, NIM_MODIFY, uid, new_hicon, &desc.tip);
+                    let readded = if modified {
+                        false
+                    } else {
+                        let fallback = new_hicon.or((!old_hicon.is_null()).then_some(old_hicon));
+                        send_icon_update(hwnd, NIM_ADD, uid, fallback, &desc.tip)
+                    };
+                    if modified || readded {
+                        {
+                            let mut map = self.icons.borrow_mut();
+                            if let Some(entry) = map.get_mut(&key) {
+                                entry.apply_modify(new_hicon, desc, light, size);
+                            }
                         }
-                    }
-                    send_icon_update(hwnd, NIM_MODIFY, uid, new_hicon, &tip);
-                    if new_hicon.is_some() && !old_hicon.is_null() {
-                        unsafe {
-                            DestroyIcon(old_hicon);
+                        if new_hicon.is_some() && !old_hicon.is_null() {
+                            unsafe {
+                                DestroyIcon(old_hicon);
+                            }
                         }
+                        if readded {
+                            added_new = true;
+                        }
+                    } else {
+                        if let Some(hicon) = new_hicon {
+                            if hicon != old_hicon {
+                                unsafe {
+                                    DestroyIcon(hicon);
+                                }
+                            }
+                        }
+                        if let Some(removed) = self.icons.borrow_mut().remove(&key) {
+                            if !removed.hicon.is_null() {
+                                unsafe {
+                                    DestroyIcon(removed.hicon);
+                                }
+                            }
+                        }
+                        retry_needed = true;
                     }
                 }
             }
@@ -483,6 +547,11 @@ impl TrayState {
 
         if added_new {
             self.arm_pin_timer();
+        }
+        if retry_needed {
+            self.arm_retry_add_timer();
+        } else {
+            self.reset_retry_add();
         }
 
         self.maybe_show_initial_balloon(false);
@@ -549,31 +618,31 @@ impl TrayState {
         self.maybe_show_initial_balloon(true);
     }
 
+    fn clear_icons(&self) {
+        let hwnd = self.hwnd.get();
+        let entries: Vec<(u32, HICON)> = {
+            let mut map = self.icons.borrow_mut();
+            map.drain().map(|(_, e)| (e.uid, e.hicon)).collect()
+        };
+        for (uid, hicon) in entries {
+            delete_tray_icon(hwnd, uid, hicon);
+        }
+    }
+
+    fn prepare_taskbar_recreate(&self) {
+        self.light.set(win32::is_light_theme());
+        self.icon_size.set(query_icon_size(self.hwnd.get(), 0));
+        self.reset_retry_add();
+        self.clear_icons();
+    }
+
     fn on_taskbar_created(&self) {
         if self.syncing.get() {
             self.recreate_needed.set(true);
             return;
         }
-        self.readd_all_icons();
-    }
-
-    fn readd_all_icons(&self) {
-        let hwnd = self.hwnd.get();
-        if hwnd.is_null() {
-            return;
-        }
-        let entries: Vec<(u32, HICON, String)> = {
-            let map = self.icons.borrow();
-            map.values()
-                .map(|e| (e.uid, e.hicon, e.desc.tip.clone()))
-                .collect()
-        };
-        for (uid, hicon, tip) in &entries {
-            send_icon_update(hwnd, NIM_ADD, *uid, Some(*hicon), tip);
-        }
-        if !entries.is_empty() {
-            self.arm_pin_timer();
-        }
+        self.prepare_taskbar_recreate();
+        self.sync_icons();
     }
 
     fn refresh_icon_size(&self, dpi: u32) {
@@ -644,14 +713,9 @@ impl TrayState {
             }
         }
 
+        self.reset_retry_add();
+        self.clear_icons();
         let hwnd = self.hwnd.get();
-        let entries: Vec<(u32, HICON)> = {
-            let mut map = self.icons.borrow_mut();
-            map.drain().map(|(_, e)| (e.uid, e.hicon)).collect()
-        };
-        for (uid, hicon) in entries {
-            delete_tray_icon(hwnd, uid, hicon);
-        }
         if !hwnd.is_null() {
             drain_queued_balloons(hwnd);
         }
@@ -733,6 +797,9 @@ unsafe extern "system" fn wnd_proc(
                     state.sync_icons();
                 }
             }
+            if is_icon_size_setting_change(wparam) {
+                state.refresh_icon_size(0);
+            }
             0
         }
         WM_DPICHANGED => {
@@ -792,6 +859,11 @@ unsafe extern "system" fn wnd_proc(
             TIMER_INITIAL_BALLOON => {
                 KillTimer(hwnd, TIMER_INITIAL_BALLOON);
                 state.on_initial_balloon_timer();
+                0
+            }
+            TIMER_RETRY_ADD => {
+                KillTimer(hwnd, TIMER_RETRY_ADD);
+                state.on_retry_add_timer();
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -947,18 +1019,20 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn encode_utf16_z_truncates_safely_at_surrogate_boundaries() {
-        let title_src = format!("{}🎧", "t".repeat(62));
-        let title = encode_utf16_z::<64>(&title_src);
-        assert_eq!(title[62], 0);
-        assert_eq!(title[63], 0);
-        assert_eq!(String::from_utf16(&title[..62]).unwrap(), "t".repeat(62));
+    fn retry_add_timer_caps_consecutive_attempts() {
+        for attempt in 0..MAX_RETRY_ADD_ATTEMPTS {
+            assert_eq!(next_retry_add_delay_ms(attempt), Some(RETRY_ADD_DELAY_MS));
+        }
+        assert_eq!(next_retry_add_delay_ms(MAX_RETRY_ADD_ATTEMPTS), None);
+        assert_eq!(next_retry_add_delay_ms(u8::MAX), None);
+    }
 
-        let body_src = format!("{}🔋", "b".repeat(254));
-        let body = encode_utf16_z::<256>(&body_src);
-        assert_eq!(body[254], 0);
-        assert_eq!(body[255], 0);
-        assert_eq!(String::from_utf16(&body[..254]).unwrap(), "b".repeat(254));
+    #[test]
+    fn setting_change_recognizes_dpi_and_nonclient_metrics() {
+        assert!(is_icon_size_setting_change(SPI_SETNONCLIENTMETRICS as WPARAM));
+        assert!(is_icon_size_setting_change(SPI_SETLOGICALDPIOVERRIDE as WPARAM));
+        assert!(!is_icon_size_setting_change(0));
+        assert!(!is_icon_size_setting_change(0x001A));
     }
 
     #[test]

@@ -220,12 +220,11 @@ pub(crate) fn forget_gone(live_paths: &[String], store: &ReadingStore, notify: &
         .filter(|p| usb_vid(p).as_deref() == Some("046d"))
         .map(|p| format!("logi:{}:", path_base(p)))
         .collect();
-    super::forget_prefix_not_in(
-        store,
-        "logi:",
-        |k| live_prefixes.iter().any(|prefix| k.starts_with(prefix)),
-        notify,
-    );
+    if store.retain_prefix("logi:", |k| {
+        live_prefixes.iter().any(|prefix| k.starts_with(prefix))
+    }) {
+        notify();
+    }
 }
 
 pub fn poll_logi(paths: &[String], stop: HANDLE, store: &ReadingStore, notify: &dyn Fn()) {

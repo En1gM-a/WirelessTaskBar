@@ -35,26 +35,6 @@ pub(crate) fn is_stopped(stop: Option<HANDLE>) -> bool {
     stop.is_some_and(|h| unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0)
 }
 
-pub(crate) fn forget_prefix_not_in<F>(
-    store: &ReadingStore,
-    prefix: &str,
-    keep: F,
-    notify: &dyn Fn(),
-) where
-    F: Fn(&str) -> bool,
-{
-    let (items, _) = store.snapshot(Instant::now());
-    let mut changed = false;
-    for (key, _) in items {
-        if key.starts_with(prefix) && !keep(&key) && store.forget(&key) {
-            changed = true;
-        }
-    }
-    if changed {
-        notify();
-    }
-}
-
 struct SharkWorker {
     paths: Vec<String>,
     stop: Arc<Handle>,
@@ -353,7 +333,7 @@ impl DeviceCoordinator {
                         break;
                     }
                     if !state.razer_paths.is_empty() {
-                        razer::poll_razer(&state.razer_paths, &store, &*notify);
+                        razer::poll_razer(&state.razer_paths, stop_h, &store, &*notify);
                     }
                     if is_stopped(Some(stop_h)) {
                         break;
