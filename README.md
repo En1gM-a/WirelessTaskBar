@@ -14,7 +14,7 @@ Each device gets its own tray icon: the device's shape with a battery bar under 
 | gray icon | no recent reading: the device is asleep or off |
 | gray Bluetooth logo, no bar | no device is reporting battery right now |
 
-Right-click any icon → **Exit** closes the app. On Windows 11 the icons pin themselves to the taskbar, so they never hide behind the **^** arrow. On Windows 10, choose them in *Settings → Personalization → Taskbar → Select which icons appear on the taskbar*.
+Right-click any icon → **Check for updates** or **Exit**. On Windows 11 the icons pin themselves to the taskbar, so they never hide behind the **^** arrow. On Windows 10, choose them in *Settings → Personalization → Taskbar → Select which icons appear on the taskbar*.
 
 ## Supported devices
 
@@ -36,29 +36,34 @@ See [Adding a device](#adding-a-device).
 
 ## Install and run
 
-### Download (no .NET needed)
+### Download
 
-1. Download `WirelessTaskBar.exe` from the [latest release](https://github.com/En1gM-a/WirelessTaskBar/releases/latest). It bundles everything it needs.
+1. Download `WirelessTaskBar.exe` from the [latest release](https://github.com/En1gM-a/WirelessTaskBar/releases/latest). It's a single native Windows executable with no runtime to install.
 2. Double-click it. The app isn't code-signed, so Windows may show *Windows protected your PC*: click **More info → Run anyway**.
 
 Your devices' icons appear on the taskbar within a few seconds. You need 64-bit Windows 10 or 11.
 
 ### Build from source
 
-You need Windows 10 or 11; the steps below install everything else. Run the commands in **PowerShell**: press **Start**, type `PowerShell` and press Enter.
+You need 64-bit Windows 10 or 11; the steps below install everything else. Run the commands in **PowerShell**: press **Start**, type `PowerShell` and press Enter.
 
 #### 1. Install the tools
 
 ```powershell
-winget install --id Microsoft.DotNet.SDK.10 -e --source winget
+winget install --id Rustlang.Rustup -e --source winget
 winget install --id Git.Git -e --source winget
 ```
 
-The first line installs the .NET 10 SDK, which builds the app. The second installs Git; skip it if you'll download the code as a ZIP instead.
+The first line installs Rust (`rustup` / `cargo`); the second installs Git (skip Git if you download the code as a ZIP instead).
 
-When they finish, **close PowerShell and open a new window**, so it finds `dotnet` and `git`.
+When they finish, **close PowerShell and open a new window**, then install the self-contained GNU toolchain (no Visual Studio C++ Build Tools workload needed; `x86_64-pc-windows-msvc` also works if you already have MSVC Build Tools):
 
-If PowerShell says `winget` isn't recognised, install *App Installer* from the Microsoft Store and try again. You can also download the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and [Git](https://git-scm.com/download/win) installers yourself.
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnu
+rustup default stable-x86_64-pc-windows-gnu
+```
+
+If PowerShell says `winget` isn't recognised, install *App Installer* from the Microsoft Store and try again, or install Rust from [rustup.rs](https://rustup.rs/) and [Git for Windows](https://git-scm.com/download/win).
 
 #### 2. Get the code
 
@@ -72,8 +77,8 @@ Without Git: on this repo's GitHub page click **Code → Download ZIP** and extr
 #### 3. Build and run
 
 ```powershell
-dotnet build -c Release
-.\bin\Release\net10.0-windows\WirelessTaskBar.exe
+cargo build --release
+.\target\release\WirelessTaskBar.exe
 ```
 
 Your devices' icons appear on the taskbar within a few seconds.
@@ -81,7 +86,9 @@ Your devices' icons appear on the taskbar within a few seconds.
 ### After installing
 
 - **Start with Windows:** press **Win + R**, type `shell:startup`, press Enter, and put a shortcut to `WirelessTaskBar.exe` in the folder that opens. Delete the shortcut to stop it.
-- **Updating:** exit the app first (right-click an icon → **Exit**), because Windows locks a running `.exe`. Then either download the new `WirelessTaskBar.exe`, or, for a source build, run `git pull` (or download the ZIP again) and repeat step 3.
+- **Auto-updates:** `WirelessTaskBar.exe` checks [GitHub Releases](https://github.com/En1gM-a/WirelessTaskBar/releases/latest) over HTTPS (`WinHTTP`) 15 seconds after startup and every 24 hours thereafter, or when you right-click an icon → **Check for updates**. When a newer stable release exists, it validates the download host, verifies the asset's `SHA-256` digest via Windows `BCrypt` (and PE `MZ` header), atomically swaps the `.exe` with rollback on failure, relaunches with `--updated`, and shows a silent tray balloon once finished.
+  - Pass `--no-update` to disable scheduled update checks (manual **Check for updates** remains available).
+  - For a source build, you can also run `git pull` and repeat step 3.
 
 ## Device not showing?
 
@@ -90,41 +97,51 @@ Your devices' icons appear on the taskbar within a few seconds.
 - **Bluetooth devices:** if *Settings → Bluetooth & devices* shows no battery % for it, the device doesn't report one, so the app can't show one either.
 - **Aula keyboards** only answer while awake. The app asks every minute, so a keyboard you switch on or wake with a key press shows within a minute.
 
-## Self-test
+## Self-test and unit tests
+
+Run the Rust unit tests and the standalone `--selftest` binary check:
 
 ```powershell
-(Start-Process .\bin\Release\net10.0-windows\WirelessTaskBar.exe -ArgumentList '--selftest' -Wait -PassThru).ExitCode
+cargo test
+(Start-Process .\target\release\WirelessTaskBar.exe -ArgumentList '--selftest' -Wait -PassThru).ExitCode
 ```
 
-`0` means every reader's parsing checks pass, including real replies captured from an Attack Shark mouse and an Aula keyboard.
+`0` from `--selftest` means all protocol parsers (including real replies captured from an Attack Shark mouse and an Aula keyboard), Bluetooth container merging, HID layout math, SemVer comparison, release JSON extraction, URL validation, and `BCrypt` SHA-256 checks pass.
 
 ## How it works
 
-Plain Win32 calls (`cfgmgr32`, `hid`, `kernel32`, `user32`) and no NuGet packages.
+Native Rust built directly on Win32 APIs via `windows-sys` (`cfgmgr32`, `hid`, `gdiplus`, `winhttp`, `bcrypt`, `kernel32`, `user32`, `shell32`, `advapi32`) with no async runtime or extra runtime dependencies. Tray updates and device topology changes are event-driven (`WM_DEVICECHANGE`, `WM_SETTINGCHANGE`, `WM_DPICHANGED`, `WM_POWERBROADCAST`, `TaskbarCreated`) with zero 2-second UI polling.
 
-| File | What it reads |
+| File | Responsibility |
 |---|---|
-| [Program.cs](Program.cs) | Bluetooth (through Windows) and Attack Shark; also draws the tray icons |
-| [Aula.cs](Aula.cs) | Aula receiver |
-| [Logitech.cs](Logitech.cs) | Logitech HID++ 2.0 |
-| [Razer.cs](Razer.cs) | Razer |
-| [GenericHid.cs](GenericHid.cs) | the standard HID battery field |
+| [src/main.rs](src/main.rs) | Entry point, CLI flags (`--selftest`, `--no-update`, `--updated`), PerMonitorV2 DPI, single-instance mutex, `.old` cleanup |
+| [src/state.rs](src/state.rs) | Thread-safe reading store, staleness/bar color rules, deterministic tray `uID`s, UTF-16 tooltip encoding |
+| [src/win32.rs](src/win32.rs) | Safe Win32 wrappers for `cfgmgr32`, overlapped HID I/O, named mutex, registry theme/pinning, and process spawning |
+| [src/tray.rs](src/tray.rs) | Hidden top-level message window, `Shell_NotifyIconW` lifecycle, DPI/theme/device/power handling, context menu |
+| [src/icon.rs](src/icon.rs) | `Gdiplus` pixel-grid icon renderer and glyph/bar `fit()` layout |
+| [src/updater.rs](src/updater.rs) | `WinHTTP` GitHub Releases checker/downloader, minimal JSON parser, `BCrypt` SHA-256 verification, atomic `.exe` swap |
+| [src/devices/mod.rs](src/devices/mod.rs) | `DeviceCoordinator`: single HID enumeration per topology change, stream lifecycle, single USB/Bluetooth poller |
+| [src/devices/bluetooth.rs](src/devices/bluetooth.rs) | Windows Bluetooth battery via `cfgmgr32` properties |
+| [src/devices/shark.rs](src/devices/shark.rs) | Attack Shark `1D57:FA60` overlapped reader |
+| [src/devices/aula.rs](src/devices/aula.rs) | Aula / MCHOSE `3554:FA09` overlapped poll |
+| [src/devices/logitech.rs](src/devices/logitech.rs) | Logitech HID++ 2.0 overlapped poll |
+| [src/devices/razer.rs](src/devices/razer.rs) | Razer 91-byte feature report poll |
+| [src/devices/generic_hid.rs](src/devices/generic_hid.rs) | Standard HID Battery Strength (`0x06:0x20`) discovery cache and poll |
 
-- **Bluetooth:** every 30 s the app reads the battery value Windows keeps for each device, the device property `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`.
+- **Bluetooth:** while at least one Bluetooth device is present, every 30 s the app reads the battery value Windows keeps for each device, `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`. When no Bluetooth device exists, polling pauses until `WM_DEVICECHANGE`.
   - A device with its connected flag (`{83DA6326-97A6-4088-9453-A1923F573B29} 15`) set to false is hidden.
   - A headset shows up in Windows as several parts (audio, hands-free, remote control). The app combines them into one icon named after the Bluetooth entry, and picks the shape from those parts.
-- **Attack Shark:** the receiver sends `03 xx 40 <state> <level>` about every 2 s (state `03` = charging). The app only listens.
-- **Aula:** once a minute the app sends the vendor apps' battery request, `13 4A …` plus a checksum, and reads the % from byte 5 and charging from byte 6 of the reply.
-  - A dozing keyboard ignores the first request, so the app resends it up to 3 times.
-- **Logitech:** HID++ 2.0 on the long HID++ channel. The app looks up the battery feature (`0x1004`, `0x1000` or `0x1001`) and the name/type feature (`0x0005`). Devices behind a receiver are asked in slots 1–6.
-- **Razer:** a 91-byte feature report with command class `07`: `80` for battery, `84` for charging. The app tries the transaction IDs that different models answer to.
-- **Standard HID:** any other USB device whose report descriptor declares *Battery Strength* (usage page `0x06`, usage `0x20`).
+- **Attack Shark:** when the receiver is connected, a dedicated overlapped reader listens for `03 xx 40 <state> <level>` about every 2 s (state `03` = charging). The app only listens and wakes the UI thread only when a rendered value changes.
+- **Aula:** while the receiver is connected, once a minute the app sends the vendor app's battery request, `13 4A …` plus a checksum, and reads the % from byte 5 and charging from byte 6 of the reply (overlapped I/O with a 1.3 s timeout, up to 3 attempts so a dozing keyboard can wake).
+- **Logitech:** HID++ 2.0 on the long HID++ channel, polled every 60 s while Logitech HID devices exist. The app looks up the battery feature (`0x1004`, `0x1000` or `0x1001`) and the name/type feature (`0x0005`). Devices behind a receiver are asked in slots 1–6.
+- **Razer:** a 91-byte feature report with command class `07`: `80` for battery, `84` for charging, polled every 60 s while Razer HID devices exist across the transaction IDs that different models answer to.
+- **Standard HID:** newly arrived non-vendor USB HID interfaces are inspected once for *Battery Strength* (usage page `0x06`, usage `0x20`) and only matching paths are polled every 60 s.
 
 ## Adding a device
 
 1. Find the receiver's USB VID/PID and HID collections (Device Manager → the device → Details → Hardware Ids).
 2. Find its battery protocol: an open-source project for the device, or what the vendor's own app sends and receives. Prefer listening, and only ever send a packet the vendor app also sends.
-3. Add a file like [Aula.cs](Aula.cs): a `partial class Program` with a loop that calls `Report(...)`, a small pure parser, and a `--selftest` case built from a real report captured from the device.
+3. Add a focused module under `src/devices/` (like [src/devices/aula.rs](src/devices/aula.rs)) wired into [src/devices/mod.rs](src/devices/mod.rs), with a pure parser, unit tests, and a `--selftest` check in [src/main.rs](src/main.rs).
 
 [BatteryHub's drivers](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/tree/main/src/drivers) document the protocols of about 100 brands and are the best place to start. BatteryHub is GPL-3.0, so take the protocol facts, not the code.
 

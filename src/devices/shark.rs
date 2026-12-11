@@ -176,7 +176,7 @@ pub(crate) fn spawn_shark_reader_monitored(
     })
 }
 
-#[allow(dead_code)] // Public entrypoint per interface spec; DeviceCoordinator calls spawn_shark_reader_monitored.
+#[cfg(test)]
 pub fn spawn_shark_reader(
     paths: Vec<String>,
     stop: Arc<Handle>,
