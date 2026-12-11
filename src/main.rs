@@ -7,5 +7,7 @@ mod devices;
 mod icon;
 #[allow(dead_code)]
 mod tray;
+#[allow(dead_code)]
+mod updater;
 
 fn main() {}
